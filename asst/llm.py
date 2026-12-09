@@ -100,7 +100,20 @@ class OpenAILLM:
             raise RuntimeError(f"cannot connect to {self.base_url}: {e.reason}") from None
 
         with response:
-            yield from parse_sse(response)
+            if not tools:
+                yield from parse_sse(response)
+                return
+            parts, calls = [], []
+            for event in parse_sse(response):
+                (parts if isinstance(event, str) else calls).append(event)
+            text = "".join(parts)
+            if not calls:
+                calls = extract_text_tool_calls(text, tools)
+                if calls:
+                    text = ""
+            if text:
+                yield text
+            yield from calls
 
 
 def parse_sse(lines: Iterable[bytes]) -> Iterator[str | ToolCall]:
@@ -131,6 +144,24 @@ def parse_sse(lines: Iterable[bytes]) -> Iterator[str | ToolCall]:
         except json.JSONDecodeError:
             arguments = {}
         yield ToolCall(call["id"], call["name"], arguments)
+
+
+def extract_text_tool_calls(text: str, tools: list[dict]) -> list[ToolCall]:
+    """Fallback: some models write the tool call as JSON text instead of using tool_calls."""
+    names = {t["name"] for t in tools}
+    decoder, calls, i = json.JSONDecoder(), [], 0
+    while (start := text.find("{", i)) != -1:
+        try:
+            item, i = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            i = start + 1
+            continue
+        args = item.get("arguments", {}) if isinstance(item, dict) else {}
+        if isinstance(item, dict) and item.get("name") in names and isinstance(args, dict):
+            args = {k: v["value"] if isinstance(v, dict) and "value" in v else v
+                    for k, v in args.items()}
+            calls.append(ToolCall(f"text_call_{len(calls)}", item["name"], args))
+    return calls
 
 
 def _error_message(e: urllib.error.HTTPError) -> str:
